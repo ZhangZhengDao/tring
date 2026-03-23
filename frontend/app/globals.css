@@ -1,0 +1,169 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #f5f4f0;
+  --bg-card: #ffffff;
+  --bg-hover: #f0efeb;
+  --text-primary: #1a1a1a;
+  --text-secondary: #6b6b6b;
+  --text-muted: #999999;
+  --border: #e5e3de;
+  --border-light: #eeedea;
+  --accent: #4a7c59;
+  --accent-light: #e8f0eb;
+  --green: #2d8a4e;
+  --green-bg: #e6f4ec;
+  --green-border: #b8dcc6;
+  --red: #c0392b;
+  --red-bg: #fdecea;
+  --red-border: #f0b8b3;
+  --amber: #b8860b;
+  --amber-bg: #fef8e7;
+  --amber-border: #f0dda0;
+  --blue: #2563eb;
+  --shadow-sm: 0 1px 3px rgba(0,0,0,0.04);
+  --shadow-md: 0 2px 8px rgba(0,0,0,0.06);
+  --shadow-lg: 0 4px 16px rgba(0,0,0,0.08);
+}
+
+body {
+  background: var(--bg);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", "Segoe UI", Inter, Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #d1cfc9; border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: #b8b6b0; }
+
+/* Card */
+.card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-sm);
+  transition: box-shadow 0.2s;
+}
+.card:hover { box-shadow: var(--shadow-md); }
+
+/* Signal badges */
+.badge-buy {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 3px 12px; border-radius: 999px;
+  font-size: 13px; font-weight: 500;
+  color: var(--green); background: var(--green-bg);
+}
+.badge-wait {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 3px 12px; border-radius: 999px;
+  font-size: 13px; font-weight: 500;
+  color: var(--amber); background: var(--amber-bg);
+}
+.badge-avoid {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 3px 12px; border-radius: 999px;
+  font-size: 13px; font-weight: 500;
+  color: var(--red); background: var(--red-bg);
+}
+
+.text-profit { color: var(--green); }
+.text-loss { color: var(--red); }
+
+/* Buttons */
+.btn-outline {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 7px 16px; border: 1px solid var(--border); border-radius: 8px;
+  font-size: 13px; color: var(--text-primary); background: var(--bg-card);
+  cursor: pointer; transition: all 0.15s;
+}
+.btn-outline:hover { background: var(--bg-hover); border-color: #bbb; }
+
+.btn-primary {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 7px 18px; border: 1px solid var(--accent); border-radius: 8px;
+  font-size: 13px; color: white; background: var(--accent);
+  cursor: pointer; transition: all 0.15s;
+}
+.btn-primary:hover { opacity: 0.9; }
+
+/* Signal card borders */
+.card-buy { border-left: 3px solid var(--green); }
+.card-wait { border-left: 3px solid var(--amber); }
+.card-avoid { border-left: 3px solid var(--red); }
+
+/* Filter pills */
+.filter-pill {
+  padding: 6px 16px; border-radius: 999px; border: 1px solid var(--border);
+  font-size: 14px; color: var(--text-secondary); background: var(--bg-card);
+  cursor: pointer; white-space: nowrap; transition: all 0.15s;
+}
+.filter-pill:hover { border-color: #aaa; }
+.filter-pill.active {
+  background: var(--text-primary); color: white; border-color: var(--text-primary);
+}
+
+/* Stat */
+.stat-label { font-size: 12px; color: var(--text-muted); margin-bottom: 4px; }
+.stat-value { font-size: 24px; font-weight: 600; line-height: 1.2; }
+.stat-sub { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
+
+/* Risk bar */
+.risk-bar-track { height: 12px; background: #eeedea; border-radius: 6px; overflow: hidden; }
+.risk-bar-fill { height: 100%; border-radius: 6px; transition: width 0.6s ease; }
+
+/* Score bar */
+.score-bar-track { height: 4px; background: #eeedea; border-radius: 2px; overflow: hidden; }
+.score-bar-fill { height: 100%; border-radius: 2px; transition: width 0.6s ease; }
+
+/* Metric row */
+.metric-item {
+  display: flex; flex-direction: column; gap: 2px;
+}
+.metric-label { font-size: 11px; color: var(--text-muted); }
+.metric-value { font-size: 14px; font-weight: 600; color: var(--text-primary); }
+
+/* AI judgment box */
+.ai-judgment {
+  background: #fafaf7; border-radius: 8px; padding: 12px 14px;
+  font-size: 13px; line-height: 1.7; color: #444;
+}
+.ai-judgment strong { color: var(--text-primary); font-weight: 600; }
+
+/* Input */
+.input-field {
+  width: 100%; padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px;
+  font-size: 14px; color: var(--text-primary); background: var(--bg-card);
+  outline: none; transition: border-color 0.15s;
+}
+.input-field:focus { border-color: var(--accent); }
+.input-field::placeholder { color: #bbb; }
+
+/* Action card (推荐操作) */
+.action-card {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 16px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg-card); cursor: pointer; transition: all 0.15s;
+}
+.action-card:hover { background: var(--bg-hover); border-color: #bbb; }
+
+/* AI chat markdown styles */
+.ai-markdown p { margin: 0.4em 0; }
+.ai-markdown p:first-child { margin-top: 0; }
+.ai-markdown p:last-child { margin-bottom: 0; }
+.ai-markdown strong { font-weight: 600; color: var(--text-primary); }
+.ai-markdown em { font-style: italic; }
+.ai-markdown h1, .ai-markdown h2, .ai-markdown h3 { font-weight: 600; margin: 0.8em 0 0.3em; color: var(--text-primary); }
+.ai-markdown h3 { font-size: 0.95em; }
+.ai-markdown ul, .ai-markdown ol { margin: 0.3em 0; padding-left: 1.4em; }
+.ai-markdown li { margin: 0.15em 0; }
+.ai-markdown blockquote { border-left: 3px solid var(--accent); padding-left: 0.8em; margin: 0.5em 0; color: var(--accent); font-weight: 500; }
+.ai-markdown hr { border: none; border-top: 1px solid var(--border); margin: 0.6em 0; }
+.ai-markdown table { width: 100%; border-collapse: collapse; margin: 0.5em 0; font-size: 0.9em; }
+.ai-markdown th, .ai-markdown td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; }
+.ai-markdown th { background: var(--bg); font-weight: 600; }
+.ai-markdown code { background: var(--bg); padding: 1px 4px; border-radius: 3px; font-size: 0.9em; }
+.ai-markdown pre { background: var(--bg); padding: 8px 12px; border-radius: 6px; overflow-x: auto; margin: 0.5em 0; }
+.ai-markdown pre code { background: none; padding: 0; }

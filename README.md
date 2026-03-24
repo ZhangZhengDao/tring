@@ -2,6 +2,10 @@
 
 > 不只是告诉你发生了什么，而是告诉你你该怎么做。
 
+## 文档入口
+
+- 系统功能说明：[`docs/system_guide.md`](docs/system_guide.md)
+
 ## 快速启动
 
 ### 1. 环境配置
@@ -81,7 +85,7 @@ stockmind/
 
 | 层级 | 技术 |
 |------|------|
-| 前端 | Next.js 14 + Tailwind CSS + ECharts |
+| 前端 | Next.js 16 + React 19 + Tailwind CSS 4 + ECharts |
 | 后端 | FastAPI + SQLAlchemy + asyncpg |
 | 数据库 | PostgreSQL (via Supabase 或本地) |
 | 缓存/队列 | Redis + APScheduler（内置）+ Celery（可选） |

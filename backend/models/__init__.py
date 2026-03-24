@@ -4,6 +4,7 @@ from backend.models.models import (
     SignalHistory, DecisionTask, StockOntology, TwinNode, TwinEdge,
     PipelineRun, PipelineStep, NewsSentiment, TradeExecution, ActionRun,
     DecisionEvidence, DecisionCase, CaseReview, MarketStateLog,
+    MarketEvent, EvidenceAtom, Hypothesis, OutcomeAttribution,
 )
 from backend.models.database import Base, get_db, engine
 
@@ -13,5 +14,6 @@ __all__ = [
     "SignalHistory", "DecisionTask", "StockOntology", "TwinNode", "TwinEdge",
     "PipelineRun", "PipelineStep", "NewsSentiment", "TradeExecution", "ActionRun",
     "DecisionEvidence", "DecisionCase", "CaseReview", "MarketStateLog",
+    "MarketEvent", "EvidenceAtom", "Hypothesis", "OutcomeAttribution",
     "Base", "get_db", "engine",
 ]

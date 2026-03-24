@@ -6,7 +6,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.models import Holding, Portfolio
+from backend.models import Holding, Portfolio, UserMemory
 from backend.services.digital_twin import get_portfolio_twin_context
 from backend.services.market_state import detect_market_state, get_state_multipliers
 
@@ -50,6 +50,10 @@ async def build_regime_profile(
     crowding_score = float((twin_context or {}).get("crowding_score", 0) or 0)
     state = (market_state or {}).get("state", "sideways")
     multipliers = get_state_multipliers(state)
+    memory_result = await db.execute(select(UserMemory).where(UserMemory.user_id == user_id))
+    memory = memory_result.scalars().first()
+    calibration_profile = memory.calibration_profile if memory else {}
+    regime_bias = dict(((calibration_profile or {}).get("weight_bias") or {}).get("regime_bias") or {})
 
     tone = "neutral"
     if state == "bear" or avg_sentiment < -0.12 or crowding_score >= 60:
@@ -91,6 +95,24 @@ async def build_regime_profile(
     if holding_count and holding_count < 4:
         size_multiplier *= 0.95
 
+    tone_bias = float(regime_bias.get(tone, 0) or 0)
+    if tone == "defensive" and tone_bias < -0.03:
+        size_multiplier *= 0.9
+        score_weights["fundamental"] = round(score_weights["fundamental"] + 0.03, 3)
+        score_weights["technical"] = round(max(0.18, score_weights["technical"] - 0.02), 3)
+        review_bias = "fast_fail"
+    elif tone == "offensive" and tone_bias > 0.03:
+        size_multiplier *= 1.04
+        score_weights["technical"] = round(score_weights["technical"] + 0.02, 3)
+        score_weights["sentiment"] = round(max(0.1, score_weights["sentiment"] - 0.01), 3)
+        review_bias = "trend_follow"
+
+    weight_sum = sum(score_weights.values())
+    if weight_sum > 0:
+        score_weights = {key: round(value / weight_sum, 3) for key, value in score_weights.items()}
+        residual = round(1 - sum(score_weights.values()), 3)
+        score_weights["sentiment"] = round(score_weights.get("sentiment", 0) + residual, 3)
+
     notes: list[str] = []
     if crowding_score >= 60:
         notes.append("组合存在较高共享暴露，新增仓位应缩小")
@@ -102,6 +124,8 @@ async def build_regime_profile(
         notes.append("大盘处于弱势区间，止损和复盘节奏应更快")
     elif state == "bull":
         notes.append("大盘顺风，可适度放宽趋势持有容忍度")
+    if tone_bias:
+        notes.append(f"历史校准对 {tone} regime 的权重偏置 {tone_bias:+.2f}")
 
     return {
         "state": state,
@@ -116,4 +140,5 @@ async def build_regime_profile(
         "stop_loss_buffer": stop_loss_buffer,
         "review_bias": review_bias,
         "notes": notes,
+        "calibration_bias": round(tone_bias, 4),
     }

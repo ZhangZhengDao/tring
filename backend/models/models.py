@@ -256,6 +256,9 @@ class UserMemory(Base):
     # Playbook snippets distilled from post-execution reviews
     playbook_patterns = Column(JSONType, default=list)
 
+    # Model calibration profile distilled from outcome attribution
+    calibration_profile = Column(JSONType, default=dict)
+
     # Recent conversation summaries for quick context injection
     recent_summaries = Column(JSONType, default=list)
 
@@ -314,12 +317,16 @@ class DecisionCase(Base):
     thesis = Column(Text, default="")
     recommendation = Column(Text, default="")
     primary_action = Column(Text, default="monitor")
+    primary_hypothesis_id = Column(GUID, ForeignKey("hypotheses.hypothesis_id"), nullable=True)
+    case_archetype = Column(Text, default="general")
     confidence = Column(Integer, default=0)
     regime_snapshot = Column(JSONType, default=dict)
     twin_snapshot = Column(JSONType, default=dict)
     risk_snapshot = Column(JSONType, default=dict)
     evidence_summary = Column(JSONType, default=list)
+    inference_summary = Column(JSONType, default=dict)
     action_options = Column(JSONType, default=list)
+    utility_summary = Column(JSONType, default=dict)
     outcome_summary = Column(JSONType, default=dict)
     learning_summary = Column(JSONType, default=dict)
     opened_at = Column(DateTime, server_default=func.now())
@@ -356,6 +363,10 @@ class TwinNode(Base):
     tags = Column(JSONType, default=list)
     state = Column(JSONType, default=dict)
     metrics = Column(JSONType, default=dict)
+    as_of = Column(DateTime, nullable=True)
+    valid_until = Column(DateTime, nullable=True)
+    provenance = Column(JSONType, default=dict)
+    confidence = Column(Float, default=0.8)
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
@@ -370,7 +381,93 @@ class TwinEdge(Base):
     relation_type = Column(Text, nullable=False, index=True)
     weight = Column(Float, default=1.0)
     edge_metadata = Column("metadata", JSONType, default=dict)
+    as_of = Column(DateTime, nullable=True)
+    valid_until = Column(DateTime, nullable=True)
+    provenance = Column(JSONType, default=dict)
+    confidence = Column(Float, default=0.75)
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class MarketEvent(Base):
+    """Append-only market/event fabric for all upstream observations."""
+    __tablename__ = "market_events"
+
+    event_id = Column(GUID, primary_key=True, default=new_uuid)
+    user_id = Column(GUID, ForeignKey("users.user_id"), nullable=True, index=True)
+    run_id = Column(GUID, ForeignKey("pipeline_runs.run_id"), nullable=True)
+    event_type = Column(Text, nullable=False, index=True)  # price_snapshot / sentiment_summary / ontology_snapshot / ...
+    source = Column(Text, nullable=False)
+    subject_key = Column(Text, nullable=False, index=True)
+    stock_code = Column(Text, nullable=True, index=True)
+    title = Column(Text, nullable=True)
+    as_of = Column(DateTime, nullable=False)
+    valid_until = Column(DateTime, nullable=True)
+    confidence = Column(Float, default=0.8)
+    provenance = Column(JSONType, default=dict)
+    payload = Column(JSONType, default=dict)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class EvidenceAtom(Base):
+    """Detector-level observation before inference synthesizes a thesis."""
+    __tablename__ = "evidence_atoms"
+
+    atom_id = Column(GUID, primary_key=True, default=new_uuid)
+    user_id = Column(GUID, ForeignKey("users.user_id"), nullable=False, index=True)
+    run_id = Column(GUID, ForeignKey("pipeline_runs.run_id"), nullable=True)
+    event_id = Column(GUID, ForeignKey("market_events.event_id"), nullable=True)
+    decision_case_id = Column(GUID, ForeignKey("decision_cases.case_id"), nullable=True)
+    insight_id = Column(GUID, ForeignKey("insights.insight_id"), nullable=True)
+    detector_name = Column(Text, nullable=False, index=True)
+    stock_code = Column(Text, nullable=True, index=True)
+    atom_type = Column(Text, nullable=False)  # signal / anomaly / context / contradiction
+    direction = Column(Text, nullable=True)   # bullish / bearish / neutral / risk_on / risk_off
+    statement = Column(Text, nullable=False)
+    strength = Column(Float, default=0.5)
+    confidence = Column(Float, default=0.7)
+    payload = Column(JSONType, default=dict)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class Hypothesis(Base):
+    """Inference-layer synthesized thesis backed by evidence atoms."""
+    __tablename__ = "hypotheses"
+
+    hypothesis_id = Column(GUID, primary_key=True, default=new_uuid)
+    user_id = Column(GUID, ForeignKey("users.user_id"), nullable=False, index=True)
+    run_id = Column(GUID, ForeignKey("pipeline_runs.run_id"), nullable=True)
+    decision_case_id = Column(GUID, ForeignKey("decision_cases.case_id"), nullable=True)
+    primary_stock_code = Column(Text, nullable=True, index=True)
+    hypothesis_type = Column(Text, nullable=False, default="thesis")
+    archetype = Column(Text, default="general")
+    thesis = Column(Text, nullable=False)
+    thesis_score = Column(Float, default=0.0)
+    confidence = Column(Float, default=0.0)
+    supporting_evidence = Column(JSONType, default=list)
+    contradictory_evidence = Column(JSONType, default=list)
+    invalidation_conditions = Column(JSONType, default=list)
+    recommended_horizon = Column(Text, default="swing")
+    payload = Column(JSONType, default=dict)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class OutcomeAttribution(Base):
+    """Outcome attribution + calibration record for a reviewed case."""
+    __tablename__ = "outcome_attributions"
+
+    attribution_id = Column(GUID, primary_key=True, default=new_uuid)
+    user_id = Column(GUID, ForeignKey("users.user_id"), nullable=False, index=True)
+    case_id = Column(GUID, ForeignKey("decision_cases.case_id"), nullable=False, index=True)
+    hypothesis_id = Column(GUID, ForeignKey("hypotheses.hypothesis_id"), nullable=True)
+    review_window = Column(Text, nullable=False)
+    analyzer_breakdown = Column(JSONType, default=list)
+    twin_exposure_breakdown = Column(JSONType, default=list)
+    action_effectiveness = Column(JSONType, default=dict)
+    confidence_calibration = Column(JSONType, default=dict)
+    recommended_weight_updates = Column(JSONType, default=dict)
+    payload = Column(JSONType, default=dict)
+    created_at = Column(DateTime, server_default=func.now())
 
 
 class PipelineRun(Base):

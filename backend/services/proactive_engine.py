@@ -15,7 +15,10 @@ from backend.services.market_data import get_stock_price, get_market_data_for_sc
 from backend.services.claude_service import _get_client
 from backend.services.semantic_layer import find_portfolio_correlations, get_correlation_context
 from backend.services.decision_case_service import create_case_from_decision
+from backend.services.decision_engine import rank_decision_options
 from backend.services.digital_twin import get_portfolio_twin_context, get_stock_decision_context
+from backend.services.inference_engine import materialize_inference
+from backend.services.market_event_service import ingest_market_context_events
 from backend.services.regime_engine import build_regime_profile
 from backend.services.risk_engine import build_risk_snapshot
 from backend.config import settings
@@ -28,6 +31,19 @@ _DEFAULT_THRESHOLDS = {
     "loss_pct": -8,             # Loss position warning threshold
     "buy_score": 70,            # Watchlist buy signal minimum score
 }
+
+
+def _ontology_targets(ontology_ctx: dict, stock: str | None) -> list[str]:
+    raw = (ontology_ctx or {}).get(stock, []) if stock else []
+    targets: list[str] = []
+    for item in raw:
+        if isinstance(item, dict):
+            relation_type = item.get("relation_type")
+            if relation_type in {"industry", "concept", "index", "macro", "peer"} and item.get("target"):
+                targets.append(str(item["target"]))
+        elif item:
+            targets.append(str(item))
+    return targets
 
 
 def _build_decision_evidence(
@@ -43,6 +59,7 @@ def _build_decision_evidence(
     twin_context: dict | None = None,
     regime_profile: dict | None = None,
     risk_snapshot: dict | None = None,
+    sentiment_ctx: dict | None = None,
 ) -> dict:
     stock = decision.get("related_stock")
     stock_market = market_ctx.get(stock, {}) if stock else {}
@@ -63,8 +80,9 @@ def _build_decision_evidence(
             "price_change_pct": stock_market.get("change_pct"),
             "price_percentile": stock_market.get("price_percentile"),
         },
-        "ontology_tags": (ontology_ctx or {}).get(stock, [])[:8] if stock else [],
+        "ontology_tags": _ontology_targets(ontology_ctx or {}, stock)[:8] if stock else [],
         "fundamental_snapshot": (fundamental_ctx or {}).get(stock, {}) if stock else {},
+        "sentiment_snapshot": (sentiment_ctx or {}).get(stock, {}) if stock else {},
         "confidence_breakdown": confidence_breakdown or {},
         "twin_context": twin_context or {},
         "regime_profile": regime_profile or {},
@@ -336,6 +354,7 @@ async def _run_scan_with_dag(user_id: str, db: AsyncSession, tracker, trigger: s
                         "pe_percentile": data.get("pe_percentile"),
                         "change_pct": data.get("change_pct"),
                         "price_percentile": data.get("price_percentile"),
+                        "turnover_rate": data.get("turnover_rate"),
                         "technical": {k: v for k, v in data.get("technical", {}).items()
                                       if k in ("rsi", "macd", "ma", "atr", "vwap", "fibonacci")},
                     }
@@ -358,9 +377,9 @@ async def _run_scan_with_dag(user_id: str, db: AsyncSession, tracker, trigger: s
             from backend.services.ontology_service import build_ontology
             ontology_ctx = {}
             for h in holdings[:5]:
-                tags = await build_ontology(h.stock_code, db)
-                if tags:
-                    ontology_ctx[h.stock_code] = [t["target"] for t in tags]
+                relations = await build_ontology(h.stock_code, db)
+                if relations:
+                    ontology_ctx[h.stock_code] = relations
             return {"ontology_ctx": ontology_ctx}
         except Exception as e:
             print(f"[proactive] Ontology error: {e}")
@@ -426,6 +445,21 @@ async def _run_scan_with_dag(user_id: str, db: AsyncSession, tracker, trigger: s
         twin_context=twin_portfolio_context,
         regime_profile=regime_profile,
     )
+    event_refs = await ingest_market_context_events(
+        user_id,
+        db,
+        run_id=str(tracker.run_id) if tracker.run_id else None,
+        portfolio_ctx=portfolio_ctx,
+        market_ctx=market_ctx,
+        fundamental_ctx=fundamental_ctx,
+        sentiment_ctx=sentiment_ctx,
+        ontology_ctx=ontology_ctx,
+        market_state=market_state,
+        news_ctx=news_ctx,
+        twin_context=twin_portfolio_context,
+        regime_profile=regime_profile,
+        risk_snapshot=risk_snapshot,
+    )
 
     print(f"[proactive] Market state: {market_state.get('state')} "
           f"(conf={market_state.get('confidence')})")
@@ -471,12 +505,13 @@ async def _run_scan_with_dag(user_id: str, db: AsyncSession, tracker, trigger: s
                         portfolio_ctx,
                         market_ctx,
                         thresholds,
-                        market_state=market_state,
-                        ontology_ctx=ontology_ctx,
-                        fundamental_ctx=fundamental_ctx,
-                        regime_profile=regime_profile,
-                        risk_snapshot=risk_snapshot,
-                    )
+                    market_state=market_state,
+                    ontology_ctx=ontology_ctx,
+                    fundamental_ctx=fundamental_ctx,
+                    sentiment_ctx=sentiment_ctx,
+                    regime_profile=regime_profile,
+                    risk_snapshot=risk_snapshot,
+                )
                 decisions.extend(items)
         except TypeError:
             # Fallback for analyzers that don't accept new kwargs
@@ -495,6 +530,7 @@ async def _run_scan_with_dag(user_id: str, db: AsyncSession, tracker, trigger: s
                             market_state=market_state,
                             ontology_ctx=ontology_ctx,
                             fundamental_ctx=fundamental_ctx,
+                            sentiment_ctx=sentiment_ctx,
                             regime_profile=regime_profile,
                             risk_snapshot=risk_snapshot,
                         )
@@ -527,6 +563,7 @@ async def _run_scan_with_dag(user_id: str, db: AsyncSession, tracker, trigger: s
                         market_state=market_state,
                         ontology_ctx=ontology_ctx,
                         fundamental_ctx=fundamental_ctx,
+                        sentiment_ctx=sentiment_ctx,
                         regime_profile=regime_profile,
                         risk_snapshot=risk_snapshot,
                     )
@@ -596,6 +633,37 @@ async def _run_scan_with_dag(user_id: str, db: AsyncSession, tracker, trigger: s
         db.add(insight)
         await db.flush()
 
+        evidence_bundle = dict(d.get("evidence_bundle") or {})
+        evidence_payload = dict(evidence_bundle.get("evidence") or {})
+        evidence_payload["confidence_breakdown"] = confidence_breakdown
+        evidence_payload["twin_context"] = d.get("stock_twin_context") or {}
+        evidence_payload["regime_profile"] = regime_profile
+        evidence_payload["risk_snapshot"] = risk_snapshot
+        evidence_payload["event_refs"] = event_refs
+
+        hypothesis, atoms, inference_summary = await materialize_inference(
+            user_id,
+            db,
+            run_id=str(tracker.run_id) if tracker.run_id else None,
+            decision=d,
+            insight_id=str(insight.insight_id),
+            event_refs=event_refs,
+            regime_profile=regime_profile,
+            stock_twin_context=d.get("stock_twin_context") or {},
+            risk_snapshot=risk_snapshot,
+            evidence_payload=evidence_payload,
+        )
+        ranked_options, utility_summary = rank_decision_options(
+            d,
+            hypothesis=inference_summary,
+            market_ctx=market_ctx,
+            stock_twin_context=d.get("stock_twin_context") or {},
+            regime_profile=regime_profile,
+            risk_snapshot=risk_snapshot,
+        )
+        d["options"] = ranked_options
+        insight.actions = ranked_options
+
         case = await create_case_from_decision(
             user_id,
             d,
@@ -605,15 +673,16 @@ async def _run_scan_with_dag(user_id: str, db: AsyncSession, tracker, trigger: s
             twin_snapshot=d.get("stock_twin_context") or twin_portfolio_context,
             risk_snapshot=risk_snapshot,
             regime_snapshot=regime_profile,
-            evidence_payload=(d.get("evidence_bundle") or {}).get("evidence") or {},
+            evidence_payload=evidence_payload,
+            primary_hypothesis_id=str(hypothesis.hypothesis_id),
+            case_archetype=inference_summary.get("archetype"),
+            inference_summary=inference_summary,
+            utility_summary=utility_summary,
         )
+        hypothesis.decision_case_id = str(case.case_id)
+        for atom in atoms:
+            atom.decision_case_id = str(case.case_id)
 
-        evidence_bundle = dict(d.get("evidence_bundle") or {})
-        evidence_payload = dict(evidence_bundle.get("evidence") or {})
-        evidence_payload["confidence_breakdown"] = confidence_breakdown
-        evidence_payload["twin_context"] = d.get("stock_twin_context") or {}
-        evidence_payload["regime_profile"] = regime_profile
-        evidence_payload["risk_snapshot"] = risk_snapshot
         db.add(DecisionEvidence(
             user_id=user_id,
             run_id=tracker.run_id,
@@ -623,7 +692,13 @@ async def _run_scan_with_dag(user_id: str, db: AsyncSession, tracker, trigger: s
             related_stock=d.get("related_stock"),
             title=d.get("title"),
             urgency=d.get("urgency"),
-            evidence=evidence_payload,
+            evidence={
+                **evidence_payload,
+                "inference_summary": inference_summary,
+                "utility_summary": utility_summary,
+                "hypothesis_id": str(hypothesis.hypothesis_id),
+                "atom_ids": [str(atom.atom_id) for atom in atoms],
+            },
             impact=evidence_bundle.get("impact") or {},
         ))
         saved.append(d)
@@ -991,9 +1066,15 @@ def _calc_decision_confidence(
         agreement_w = learned_weights.get("indicator_agreement_w", 0.30)
         urgency_w = learned_weights.get("urgency_w", 0.30)
         conf_adj = learned_weights.get("confidence_adjustment", 0)
+        analyzer_bias = dict(learned_weights.get("analyzer_bias") or {})
+        regime_bias = dict(learned_weights.get("regime_bias") or {})
+        twin_bias = dict(learned_weights.get("twin_bias") or {})
     else:
         signal_w, agreement_w, urgency_w = 0.40, 0.30, 0.30
         conf_adj = 0
+        analyzer_bias = {}
+        regime_bias = {}
+        twin_bias = {}
 
     stock = decision.get("related_stock")
     tech = market_ctx.get(stock, {}).get("technical", {}) if stock else {}
@@ -1061,6 +1142,19 @@ def _calc_decision_confidence(
             if crowding_risk > 60:
                 context_adjustment += 4
 
+        analyzer_adjustment = float(analyzer_bias.get(decision.get("source_analyzer"), 0) or 0) * 25
+        regime_adjustment = float(regime_bias.get(tone, 0) or 0) * 20
+        shared_relations = stock_twin_context.get("shared_relations") or []
+        shared_bias = 0.0
+        if shared_relations:
+            bias_values = [float(twin_bias.get(relation, 0) or 0) for relation in shared_relations[:4]]
+            if bias_values:
+                shared_bias = sum(bias_values) / len(bias_values) * 18
+        context_adjustment += int(round(analyzer_adjustment + regime_adjustment + shared_bias))
+    else:
+        tone = regime_profile.get("tone", "neutral")
+        context_adjustment += int(round(float(regime_bias.get(tone, 0) or 0) * 18))
+
     confidence = int(signal_score * signal_w + agreement_score * agreement_w + urgency_score * urgency_w)
     confidence = max(10, min(95, confidence + conf_adj))
     confidence = max(10, min(95, confidence + context_adjustment))
@@ -1075,6 +1169,14 @@ def _calc_decision_confidence(
                 "indicator_agreement": agreement_w,
                 "urgency": urgency_w,
                 "adjustment": conf_adj,
+            },
+            "calibration": {
+                "analyzer_bias": analyzer_bias.get(decision.get("source_analyzer")),
+                "regime_bias": regime_bias.get((regime_profile or {}).get("tone", "neutral")),
+                "shared_relation_bias": {
+                    relation: twin_bias.get(relation)
+                    for relation in (stock_twin_context or {}).get("shared_relations", [])[:4]
+                },
             },
         }
     return confidence

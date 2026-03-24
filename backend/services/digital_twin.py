@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import delete, select
@@ -57,6 +58,26 @@ def _merge_tags(existing: list[str], new_tags: list[str]) -> list[str]:
     return merged
 
 
+def _merge_provenance(existing: dict[str, Any] | None, new_data: dict[str, Any] | None) -> dict[str, Any]:
+    existing = dict(existing or {})
+    new_data = dict(new_data or {})
+    existing_sources = list(existing.get("sources") or [])
+    new_sources = list(new_data.get("sources") or [])
+    merged_sources = list(dict.fromkeys(existing_sources + new_sources))
+    merged = {**existing, **new_data}
+    if merged_sources:
+        merged["sources"] = merged_sources
+    return merged
+
+
+def _normalize_dt(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
 def _upsert_node(
     nodes: dict[str, dict[str, Any]],
     *,
@@ -67,7 +88,13 @@ def _upsert_node(
     tags: list[str] | None = None,
     state: dict[str, Any] | None = None,
     metrics: dict[str, Any] | None = None,
+    as_of: datetime | None = None,
+    valid_until: datetime | None = None,
+    provenance: dict[str, Any] | None = None,
+    confidence: float | None = None,
 ) -> dict[str, Any]:
+    as_of = _normalize_dt(as_of)
+    valid_until = _normalize_dt(valid_until)
     node = nodes.get(entity_key)
     if not node:
         node = {
@@ -78,6 +105,10 @@ def _upsert_node(
             "tags": list(tags or []),
             "state": dict(state or {}),
             "metrics": dict(metrics or {}),
+            "as_of": as_of,
+            "valid_until": valid_until,
+            "provenance": dict(provenance or {}),
+            "confidence": round(float(confidence if confidence is not None else 0.8), 3),
         }
         nodes[entity_key] = node
         return node
@@ -88,6 +119,15 @@ def _upsert_node(
     node["tags"] = _merge_tags(node.get("tags", []), tags or [])
     node["state"] = {**(node.get("state") or {}), **(state or {})}
     node["metrics"] = {**(node.get("metrics") or {}), **(metrics or {})}
+    current_as_of = _normalize_dt(node.get("as_of"))
+    current_valid_until = _normalize_dt(node.get("valid_until"))
+    if as_of and (current_as_of is None or as_of > current_as_of):
+        node["as_of"] = as_of
+    if valid_until and (current_valid_until is None or valid_until > current_valid_until):
+        node["valid_until"] = valid_until
+    node["provenance"] = _merge_provenance(node.get("provenance"), provenance)
+    if confidence is not None:
+        node["confidence"] = round(max(float(node.get("confidence", 0) or 0), float(confidence or 0)), 3)
     return node
 
 
@@ -99,7 +139,13 @@ def _upsert_edge(
     relation_type: str,
     weight: float = 1.0,
     metadata: dict[str, Any] | None = None,
+    as_of: datetime | None = None,
+    valid_until: datetime | None = None,
+    provenance: dict[str, Any] | None = None,
+    confidence: float | None = None,
 ) -> dict[str, Any]:
+    as_of = _normalize_dt(as_of)
+    valid_until = _normalize_dt(valid_until)
     edge_key = (source_key, target_key, relation_type)
     edge = edges.get(edge_key)
     if not edge:
@@ -109,12 +155,25 @@ def _upsert_edge(
             "relation_type": relation_type,
             "weight": round(float(weight or 0), 4),
             "metadata": dict(metadata or {}),
+            "as_of": as_of,
+            "valid_until": valid_until,
+            "provenance": dict(provenance or {}),
+            "confidence": round(float(confidence if confidence is not None else 0.75), 3),
         }
         edges[edge_key] = edge
         return edge
 
     edge["weight"] = round(max(edge.get("weight", 0), float(weight or 0)), 4)
     edge["metadata"] = {**(edge.get("metadata") or {}), **(metadata or {})}
+    current_as_of = _normalize_dt(edge.get("as_of"))
+    current_valid_until = _normalize_dt(edge.get("valid_until"))
+    if as_of and (current_as_of is None or as_of > current_as_of):
+        edge["as_of"] = as_of
+    if valid_until and (current_valid_until is None or valid_until > current_valid_until):
+        edge["valid_until"] = valid_until
+    edge["provenance"] = _merge_provenance(edge.get("provenance"), provenance)
+    if confidence is not None:
+        edge["confidence"] = round(max(float(edge.get("confidence", 0) or 0), float(confidence or 0)), 3)
     return edge
 
 
@@ -143,6 +202,10 @@ def _serialize_node(node: TwinNode) -> dict[str, Any]:
         "tags": node.tags or [],
         "state": node.state or {},
         "metrics": node.metrics or {},
+        "as_of": node.as_of.isoformat() if node.as_of else None,
+        "valid_until": node.valid_until.isoformat() if node.valid_until else None,
+        "provenance": node.provenance or {},
+        "confidence": node.confidence,
         "updated_at": node.updated_at.isoformat() if node.updated_at else None,
     }
 
@@ -154,6 +217,10 @@ def _serialize_edge(edge: TwinEdge) -> dict[str, Any]:
         "relation_type": edge.relation_type,
         "weight": edge.weight,
         "metadata": edge.edge_metadata or {},
+        "as_of": edge.as_of.isoformat() if edge.as_of else None,
+        "valid_until": edge.valid_until.isoformat() if edge.valid_until else None,
+        "provenance": edge.provenance or {},
+        "confidence": edge.confidence,
         "updated_at": edge.updated_at.isoformat() if edge.updated_at else None,
     }
 
@@ -254,6 +321,8 @@ async def build_user_twin(
     insights = insight_result.scalars().all()
 
     market_state = await detect_market_state()
+    as_of = datetime.now(timezone.utc)
+    default_valid_until = as_of + timedelta(days=1)
 
     nodes: dict[str, dict[str, Any]] = {}
     edges: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -271,6 +340,10 @@ async def build_user_twin(
             "holding_count": len(holdings),
             "watch_count": len(watchlist),
         },
+        as_of=as_of,
+        valid_until=default_valid_until,
+        provenance={"sources": ["portfolio"], "entity": "portfolio"},
+        confidence=0.94,
     )
 
     market_key = _market_key()
@@ -283,6 +356,10 @@ async def build_user_twin(
         tags=[market_state.get("state", "sideways")],
         state=market_state,
         metrics={"confidence": market_state.get("confidence", 0)},
+        as_of=as_of,
+        valid_until=as_of + timedelta(hours=6),
+        provenance={"sources": ["market_state"], "entity": "market"},
+        confidence=max(0.45, min(0.95, float(market_state.get("confidence", 0) or 0) / 100)),
     )
     _upsert_edge(
         edges,
@@ -291,6 +368,10 @@ async def build_user_twin(
         relation_type="context_for",
         weight=(market_state.get("confidence", 0) or 0) / 100,
         metadata={"state": market_state.get("state")},
+        as_of=as_of,
+        valid_until=as_of + timedelta(hours=6),
+        provenance={"sources": ["market_state"]},
+        confidence=max(0.45, min(0.95, float(market_state.get("confidence", 0) or 0) / 100)),
     )
 
     stock_codes: set[str] = set()
@@ -321,6 +402,10 @@ async def build_user_twin(
                 "triggered_tasks": 0,
                 "insight_count": 0,
             },
+            as_of=as_of,
+            valid_until=default_valid_until,
+            provenance={"sources": ["holding"], "entity": "stock"},
+            confidence=0.93,
         )
         _upsert_edge(
             edges,
@@ -333,6 +418,10 @@ async def build_user_twin(
                 "market_value": round(float(holding.market_value or 0), 2),
                 "pnl_pct": round(float(holding.pnl_pct or 0), 2),
             },
+            as_of=as_of,
+            valid_until=default_valid_until,
+            provenance={"sources": ["holding"]},
+            confidence=0.93,
         )
 
     for watch in watchlist:
@@ -357,6 +446,10 @@ async def build_user_twin(
                 "watchlisted": True,
                 "watch_score": int(watch.ai_score or 0),
             },
+            as_of=as_of,
+            valid_until=default_valid_until,
+            provenance={"sources": ["watchlist"], "entity": "stock"},
+            confidence=0.83,
         )
         _upsert_edge(
             edges,
@@ -368,6 +461,10 @@ async def build_user_twin(
                 "signal": watch.signal,
                 "signal_title": watch.signal_title,
             },
+            as_of=as_of,
+            valid_until=default_valid_until,
+            provenance={"sources": ["watchlist"]},
+            confidence=max(0.35, min(0.86, float(watch.ai_score or 0) / 100)),
         )
 
     for task in tasks:
@@ -388,6 +485,10 @@ async def build_user_twin(
                 "pending_tasks": pending_tasks + (1 if task.status == "pending" else 0),
                 "triggered_tasks": triggered_tasks + (1 if task.status == "triggered" else 0),
             },
+            as_of=as_of,
+            valid_until=_normalize_dt(task.expires_at) or default_valid_until,
+            provenance={"sources": ["decision_task"], "entity": "stock"},
+            confidence=0.82,
         )
 
         task_key = _task_key(str(task.task_id))
@@ -409,6 +510,10 @@ async def build_user_twin(
                 "has_expiry": bool(task.expires_at),
                 "price_at_creation": task.price_at_creation,
             },
+            as_of=_normalize_dt(task.created_at) or as_of,
+            valid_until=_normalize_dt(task.expires_at) or default_valid_until,
+            provenance={"sources": ["decision_task"], "entity": "task"},
+            confidence=0.84,
         )
         _upsert_edge(
             edges,
@@ -416,6 +521,10 @@ async def build_user_twin(
             target_key=task_key,
             relation_type="monitors",
             metadata={"status": task.status},
+            as_of=_normalize_dt(task.created_at) or as_of,
+            valid_until=_normalize_dt(task.expires_at) or default_valid_until,
+            provenance={"sources": ["decision_task"]},
+            confidence=0.84,
         )
         _upsert_edge(
             edges,
@@ -429,6 +538,10 @@ async def build_user_twin(
                 "condition_type": task.condition_type,
                 "condition_value": task.condition_value,
             },
+            as_of=_normalize_dt(task.created_at) or as_of,
+            valid_until=_normalize_dt(task.expires_at) or default_valid_until,
+            provenance={"sources": ["decision_task"]},
+            confidence=0.84,
         )
 
     for insight in insights:
@@ -448,6 +561,10 @@ async def build_user_twin(
                     "insight_count": int(current_metrics.get("insight_count") or 0) + 1,
                     "latest_insight_confidence": int(insight.confidence or 0),
                 },
+                as_of=_normalize_dt(insight.triggered_at) or as_of,
+                valid_until=default_valid_until,
+                provenance={"sources": ["insight"], "entity": "stock"},
+                confidence=max(0.45, min(0.95, float(insight.confidence or 0) / 100)),
             )
 
         insight_key = _insight_key(str(insight.insight_id))
@@ -467,6 +584,10 @@ async def build_user_twin(
                 "confidence": int(insight.confidence or 0),
                 "is_read": bool(insight.is_read),
             },
+            as_of=_normalize_dt(insight.triggered_at) or as_of,
+            valid_until=default_valid_until,
+            provenance={"sources": ["insight"], "entity": "insight"},
+            confidence=max(0.45, min(0.95, float(insight.confidence or 0) / 100)),
         )
         _upsert_edge(
             edges,
@@ -479,6 +600,10 @@ async def build_user_twin(
                 "analyzer": insight.source_analyzer,
                 "is_adopted": bool(insight.is_adopted),
             },
+            as_of=_normalize_dt(insight.triggered_at) or as_of,
+            valid_until=default_valid_until,
+            provenance={"sources": ["insight"]},
+            confidence=max(0.45, min(0.95, float(insight.confidence or 0) / 100)),
         )
 
     for case in cases:
@@ -498,6 +623,10 @@ async def build_user_twin(
             metrics={
                 "confidence": int(case.confidence or 0),
             },
+            as_of=_normalize_dt(case.updated_at) or _normalize_dt(case.opened_at) or as_of,
+            valid_until=default_valid_until if case.status != "closed" else _normalize_dt(case.closed_at) or default_valid_until,
+            provenance={"sources": ["decision_case"], "entity": "case"},
+            confidence=max(0.45, min(0.95, float(case.confidence or 0) / 100)),
         )
         _upsert_edge(
             edges,
@@ -506,6 +635,10 @@ async def build_user_twin(
             relation_type="tracks",
             weight=max(0.1, float(case.confidence or 50) / 100),
             metadata={"status": case.status, "stage": case.lifecycle_stage},
+            as_of=_normalize_dt(case.updated_at) or _normalize_dt(case.opened_at) or as_of,
+            valid_until=default_valid_until if case.status != "closed" else _normalize_dt(case.closed_at) or default_valid_until,
+            provenance={"sources": ["decision_case"]},
+            confidence=max(0.45, min(0.95, float(case.confidence or 0) / 100)),
         )
         if case.primary_stock_code:
             stock_codes.add(case.primary_stock_code)
@@ -525,6 +658,10 @@ async def build_user_twin(
                     "triggered_tasks": int(existing_metrics.get("triggered_tasks", 0) or 0),
                     "insight_count": int(existing_metrics.get("insight_count", 0) or 0),
                 },
+                as_of=_normalize_dt(case.updated_at) or _normalize_dt(case.opened_at) or as_of,
+                valid_until=default_valid_until,
+                provenance={"sources": ["decision_case"], "entity": "stock"},
+                confidence=max(0.45, min(0.95, float(case.confidence or 0) / 100)),
             )
             _upsert_edge(
                 edges,
@@ -533,6 +670,10 @@ async def build_user_twin(
                 relation_type="focuses_on",
                 weight=max(0.1, float(case.confidence or 50) / 100),
                 metadata={"primary_action": case.primary_action},
+                as_of=_normalize_dt(case.updated_at) or _normalize_dt(case.opened_at) or as_of,
+                valid_until=default_valid_until,
+                provenance={"sources": ["decision_case"]},
+                confidence=max(0.45, min(0.95, float(case.confidence or 0) / 100)),
             )
 
     for stock_code in sorted(stock_codes):
@@ -560,6 +701,10 @@ async def build_user_twin(
                         "triggered_tasks": 0,
                         "insight_count": 0,
                     },
+                    as_of=as_of,
+                    valid_until=as_of + timedelta(days=2),
+                    provenance={"sources": [relation_source], "entity": "peer"},
+                    confidence=confidence,
                 )
                 _upsert_edge(
                     edges,
@@ -568,6 +713,10 @@ async def build_user_twin(
                     relation_type="peer_of",
                     weight=confidence,
                     metadata={**metadata, "source": relation_source},
+                    as_of=as_of,
+                    valid_until=as_of + timedelta(days=2),
+                    provenance={"sources": [relation_source]},
+                    confidence=confidence,
                 )
                 continue
 
@@ -586,6 +735,10 @@ async def build_user_twin(
                     "metadata": metadata,
                 },
                 metrics={"confidence": round(confidence, 2)},
+                as_of=as_of,
+                valid_until=as_of + timedelta(days=2),
+                provenance={"sources": [relation_source], "entity": relation_type},
+                confidence=confidence,
             )
             _upsert_edge(
                 edges,
@@ -598,6 +751,10 @@ async def build_user_twin(
                     "relation_type": relation_type,
                     "source": relation_source,
                 },
+                as_of=as_of,
+                valid_until=as_of + timedelta(days=2),
+                provenance={"sources": [relation_source]},
+                confidence=confidence,
             )
 
         if market_state.get("state"):
@@ -608,6 +765,10 @@ async def build_user_twin(
                 relation_type="prices",
                 weight=max(0.1, float((nodes.get(stock_key) or {}).get("metrics", {}).get("portfolio_weight", 0)) / 100),
                 metadata={"state": market_state.get("state")},
+                as_of=as_of,
+                valid_until=as_of + timedelta(hours=6),
+                provenance={"sources": ["market_state"]},
+                confidence=max(0.45, min(0.95, float(market_state.get("confidence", 0) or 0) / 100)),
             )
 
     await db.execute(delete(TwinEdge).where(TwinEdge.user_id == user_id))
@@ -623,6 +784,10 @@ async def build_user_twin(
             tags=node.get("tags") or [],
             state=node.get("state") or {},
             metrics=node.get("metrics") or {},
+            as_of=node.get("as_of"),
+            valid_until=node.get("valid_until"),
+            provenance=node.get("provenance") or {},
+            confidence=node.get("confidence", 0.8),
         ))
 
     for edge in edges.values():
@@ -633,6 +798,10 @@ async def build_user_twin(
             relation_type=edge["relation_type"],
             weight=edge.get("weight", 1.0),
             edge_metadata=edge.get("metadata") or {},
+            as_of=edge.get("as_of"),
+            valid_until=edge.get("valid_until"),
+            provenance=edge.get("provenance") or {},
+            confidence=edge.get("confidence", 0.75),
         ))
 
     await db.commit()
@@ -812,8 +981,12 @@ async def get_portfolio_twin_context(user_id: str, db: AsyncSession, *, refresh:
             "name": target_name,
             "total_weight": 0.0,
             "members": [],
+            "confidence_sum": 0.0,
+            "count": 0,
         })
         bucket["total_weight"] += stock_weight
+        bucket["confidence_sum"] += float(edge.get("confidence", 0) or 0)
+        bucket["count"] += 1
         bucket["members"].append({
             "stock_code": edge["source_key"].split(":", 1)[-1],
             "stock_name": stock_node.get("name"),
@@ -828,6 +1001,7 @@ async def get_portfolio_twin_context(user_id: str, db: AsyncSession, *, refresh:
             "name": item["name"],
             "total_weight": round(item["total_weight"], 2),
             "member_count": len(dedup_members),
+            "avg_confidence": round(item["confidence_sum"] / max(item["count"], 1), 3),
             "members": dedup_members[:5],
         })
     shared_exposures.sort(key=lambda item: (item["total_weight"], item["member_count"]), reverse=True)
@@ -849,6 +1023,7 @@ async def get_portfolio_twin_context(user_id: str, db: AsyncSession, *, refresh:
         "shared_exposures": shared_exposures[:12],
         "focus_stocks": focus_stocks[:8],
         "market_state": graph.get("summary", {}).get("market_state"),
+        "as_of": next((node.get("as_of") for node in nodes if node.get("entity_type") == "portfolio"), None),
     }
 
 
@@ -917,4 +1092,8 @@ async def get_stock_decision_context(user_id: str, stock_code: str, db: AsyncSes
         "pending_tasks": pending_tasks,
         "insight_count": insight_count,
         "related_positions": related_positions[:6],
+        "as_of": stock.get("as_of"),
+        "valid_until": stock.get("valid_until"),
+        "provenance": stock.get("provenance") or {},
+        "confidence": stock.get("confidence"),
     }

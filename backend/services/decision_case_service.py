@@ -13,11 +13,15 @@ from backend.models import (
     DecisionCase,
     DecisionEvidence,
     DecisionTask,
+    EvidenceAtom,
+    Hypothesis,
     Insight,
+    OutcomeAttribution,
     TradeExecution,
-    UserMemory,
 )
 from backend.services.market_data import get_stock_price
+from backend.services.memory_service import get_or_create_memory
+from backend.services.outcome_attribution import record_outcome_attribution
 
 
 _REVIEW_WINDOWS = {
@@ -101,6 +105,10 @@ async def create_case_from_decision(
     risk_snapshot: dict[str, Any] | None = None,
     regime_snapshot: dict[str, Any] | None = None,
     evidence_payload: dict[str, Any] | None = None,
+    primary_hypothesis_id: str | None = None,
+    case_archetype: str | None = None,
+    inference_summary: dict[str, Any] | None = None,
+    utility_summary: dict[str, Any] | None = None,
 ) -> DecisionCase:
     primary_option = ((decision.get("options") or [{}])[0] or {})
     case = DecisionCase(
@@ -113,9 +121,11 @@ async def create_case_from_decision(
         source_trigger=source_trigger,
         urgency=decision.get("urgency", "info"),
         title=decision.get("title", "未命名决策案例"),
-        thesis=decision.get("body", ""),
+        thesis=(inference_summary or {}).get("thesis") or decision.get("body", ""),
         recommendation=primary_option.get("label") or decision.get("title", ""),
         primary_action=primary_option.get("action") or "monitor",
+        primary_hypothesis_id=primary_hypothesis_id,
+        case_archetype=case_archetype or "general",
         confidence=int(decision.get("confidence") or 0),
         regime_snapshot=regime_snapshot or {},
         twin_snapshot=twin_snapshot or {},
@@ -127,7 +137,9 @@ async def create_case_from_decision(
             risk_snapshot=risk_snapshot,
             regime_snapshot=regime_snapshot,
         ),
+        inference_summary=inference_summary or {},
         action_options=decision.get("options") or [],
+        utility_summary=utility_summary or {},
     )
     db.add(case)
     await db.flush()
@@ -212,6 +224,8 @@ async def ensure_manual_case(
         recommendation=requested_action,
         primary_action=requested_action,
         confidence=55,
+        primary_hypothesis_id=None,
+        case_archetype="manual",
         regime_snapshot=regime_snapshot or {},
         twin_snapshot=twin_snapshot or {},
         risk_snapshot=risk_snapshot or {},
@@ -219,6 +233,11 @@ async def ensure_manual_case(
             "source": "manual",
             "notes": notes or "",
         }],
+        inference_summary={
+            "thesis": notes or f"从执行入口发起的 {requested_action} 操作",
+            "confidence": 55,
+            "recommended_horizon": "manual",
+        },
         action_options=[{
             "label": requested_action,
             "action": requested_action,
@@ -226,6 +245,12 @@ async def ensure_manual_case(
             "impact": "由用户手动发起",
             "prompt": notes or "",
         }],
+        utility_summary={
+            "best_action": requested_action,
+            "best_label": requested_action,
+            "best_score": 55,
+            "inputs": {},
+        },
     )
     db.add(case)
     await db.flush()
@@ -322,12 +347,7 @@ async def update_case_from_execution(
 
 
 async def _append_playbook_pattern(user_id: str, pattern: dict[str, Any], db: AsyncSession) -> None:
-    result = await db.execute(select(UserMemory).where(UserMemory.user_id == user_id))
-    memory = result.scalars().first()
-    if not memory:
-        memory = UserMemory(user_id=user_id)
-        db.add(memory)
-        await db.flush()
+    memory = await get_or_create_memory(user_id, db)
     patterns = list(memory.playbook_patterns or [])
     patterns.append(pattern)
     memory.playbook_patterns = patterns[-30:]
@@ -412,6 +432,28 @@ async def run_due_case_reviews(user_id: str, db: AsyncSession) -> list[dict[str,
         })
         case.learning_summary = learning_summary
 
+        attribution = await record_outcome_attribution(case, review, db)
+        learning_summary["attribution"] = {
+            "attribution_id": str(attribution.attribution_id),
+            "confidence_gap": (attribution.confidence_calibration or {}).get("gap"),
+            "top_analyzer": (attribution.analyzer_breakdown or [{}])[0].get("analyzer") if attribution.analyzer_breakdown else None,
+            "twin_exposures": [item.get("name") for item in (attribution.twin_exposure_breakdown or [])[:3]],
+        }
+        case.learning_summary = learning_summary
+
+        insight_result = await db.execute(select(Insight).where(Insight.decision_case_id == case.case_id))
+        linked_insights = insight_result.scalars().all()
+        for insight in linked_insights:
+            insight.outcome_pct = return_pct
+
+        memory = await get_or_create_memory(str(case.user_id), db)
+        decisions = list(memory.adopted_decisions or [])
+        for item in decisions:
+            if item.get("insight_id") in {str(insight.insight_id) for insight in linked_insights}:
+                item["outcome_pct"] = return_pct
+                item["last_review_window"] = review.review_window
+        memory.adopted_decisions = decisions
+
         await _append_playbook_pattern(str(case.user_id), {
             "case_id": str(case.case_id),
             "title": case.title,
@@ -420,6 +462,7 @@ async def run_due_case_reviews(user_id: str, db: AsyncSession) -> list[dict[str,
             "verdict": verdict,
             "regime": (case.regime_snapshot or {}).get("state"),
             "action": case.primary_action,
+            "archetype": case.case_archetype,
         }, db)
 
         completed.append({
@@ -436,7 +479,20 @@ async def run_due_case_reviews(user_id: str, db: AsyncSession) -> list[dict[str,
 
 
 async def _load_case_children(case_ids: list[str], db: AsyncSession) -> dict[str, dict[str, list[Any]]]:
-    bundles = {case_id: {"insights": [], "tasks": [], "actions": [], "executions": [], "evidence": [], "reviews": []} for case_id in case_ids}
+    bundles = {
+        case_id: {
+            "insights": [],
+            "tasks": [],
+            "actions": [],
+            "executions": [],
+            "evidence": [],
+            "reviews": [],
+            "atoms": [],
+            "hypotheses": [],
+            "attributions": [],
+        }
+        for case_id in case_ids
+    }
     if not case_ids:
         return bundles
 
@@ -464,6 +520,18 @@ async def _load_case_children(case_ids: list[str], db: AsyncSession) -> dict[str
     for item in review_result.scalars().all():
         bundles[str(item.case_id)]["reviews"].append(item)
 
+    atom_result = await db.execute(select(EvidenceAtom).where(EvidenceAtom.decision_case_id.in_(case_ids)))
+    for item in atom_result.scalars().all():
+        bundles[str(item.decision_case_id)]["atoms"].append(item)
+
+    hypothesis_result = await db.execute(select(Hypothesis).where(Hypothesis.decision_case_id.in_(case_ids)))
+    for item in hypothesis_result.scalars().all():
+        bundles[str(item.decision_case_id)]["hypotheses"].append(item)
+
+    attribution_result = await db.execute(select(OutcomeAttribution).where(OutcomeAttribution.case_id.in_(case_ids)))
+    for item in attribution_result.scalars().all():
+        bundles[str(item.case_id)]["attributions"].append(item)
+
     return bundles
 
 
@@ -487,12 +555,16 @@ def _serialize_case(case: DecisionCase, bundle: dict[str, list[Any]]) -> dict[st
         "thesis": case.thesis,
         "recommendation": case.recommendation,
         "primary_action": case.primary_action,
+        "primary_hypothesis_id": str(case.primary_hypothesis_id) if case.primary_hypothesis_id else None,
+        "case_archetype": case.case_archetype,
         "confidence": case.confidence,
         "regime_snapshot": case.regime_snapshot or {},
         "twin_snapshot": case.twin_snapshot or {},
         "risk_snapshot": case.risk_snapshot or {},
         "evidence_summary": case.evidence_summary or [],
+        "inference_summary": case.inference_summary or {},
         "action_options": case.action_options or [],
+        "utility_summary": case.utility_summary or {},
         "outcome_summary": case.outcome_summary or {},
         "learning_summary": case.learning_summary or {},
         "opened_at": _serialize_dt(case.opened_at),
@@ -505,6 +577,9 @@ def _serialize_case(case: DecisionCase, bundle: dict[str, list[Any]]) -> dict[st
             "executions": len(bundle.get("executions", [])),
             "evidence": len(bundle.get("evidence", [])),
             "reviews": len(bundle.get("reviews", [])),
+            "atoms": len(bundle.get("atoms", [])),
+            "hypotheses": len(bundle.get("hypotheses", [])),
+            "attributions": len(bundle.get("attributions", [])),
         },
         "latest_action": {
             "requested_action": latest_action.requested_action,
@@ -571,6 +646,37 @@ def _serialize_case(case: DecisionCase, bundle: dict[str, list[Any]]) -> dict[st
             }
             for item in sorted(bundle.get("evidence", []), key=lambda i: i.created_at or datetime.min, reverse=True)
         ],
+        "evidence_atoms": [
+            {
+                "atom_id": str(item.atom_id),
+                "detector_name": item.detector_name,
+                "atom_type": item.atom_type,
+                "direction": item.direction,
+                "statement": item.statement,
+                "strength": item.strength,
+                "confidence": item.confidence,
+                "payload": item.payload or {},
+                "created_at": _serialize_dt(item.created_at),
+            }
+            for item in sorted(bundle.get("atoms", []), key=lambda i: i.created_at or datetime.min, reverse=True)
+        ],
+        "hypotheses": [
+            {
+                "hypothesis_id": str(item.hypothesis_id),
+                "hypothesis_type": item.hypothesis_type,
+                "archetype": item.archetype,
+                "thesis": item.thesis,
+                "thesis_score": item.thesis_score,
+                "confidence": item.confidence,
+                "supporting_evidence": item.supporting_evidence or [],
+                "contradictory_evidence": item.contradictory_evidence or [],
+                "invalidation_conditions": item.invalidation_conditions or [],
+                "recommended_horizon": item.recommended_horizon,
+                "payload": item.payload or {},
+                "updated_at": _serialize_dt(item.updated_at),
+            }
+            for item in sorted(bundle.get("hypotheses", []), key=lambda i: i.updated_at or i.created_at or datetime.min, reverse=True)
+        ],
         "reviews": [
             {
                 "review_id": str(item.review_id),
@@ -585,6 +691,20 @@ def _serialize_case(case: DecisionCase, bundle: dict[str, list[Any]]) -> dict[st
                 "review_notes": item.review_notes or {},
             }
             for item in reviews
+        ],
+        "outcome_attributions": [
+            {
+                "attribution_id": str(item.attribution_id),
+                "review_window": item.review_window,
+                "analyzer_breakdown": item.analyzer_breakdown or [],
+                "twin_exposure_breakdown": item.twin_exposure_breakdown or [],
+                "action_effectiveness": item.action_effectiveness or {},
+                "confidence_calibration": item.confidence_calibration or {},
+                "recommended_weight_updates": item.recommended_weight_updates or {},
+                "payload": item.payload or {},
+                "created_at": _serialize_dt(item.created_at),
+            }
+            for item in sorted(bundle.get("attributions", []), key=lambda i: i.created_at or datetime.min, reverse=True)
         ],
     }
 

@@ -56,6 +56,25 @@ def _round_lot(quantity: float | int) -> int:
     return (qty // 100) * 100
 
 
+def _match_case_option(case_options: list[dict[str, Any]] | None, requested_action: str, normalized_action: str) -> dict[str, Any] | None:
+    options = list(case_options or [])
+    if not options:
+        return None
+    requested = str(requested_action or "").strip().lower()
+    normalized = str(normalized_action or "").strip().lower()
+    for option in options:
+        label = str(option.get("label") or "").strip().lower()
+        action = str(option.get("action") or "").strip().lower()
+        if requested and requested == label:
+            return option
+        if requested and requested == action:
+            return option
+    for option in options:
+        if str(option.get("action") or "").strip().lower() == normalized:
+            return option
+    return options[0]
+
+
 def _serialize_dt(value: datetime | None) -> str | None:
     if not value:
         return None
@@ -359,20 +378,6 @@ async def plan_execution(
         regime_profile=regime_profile,
     )
     stock_twin_context = await get_stock_decision_context(user_id, stock_code, db, refresh=False)
-
-    planned_quantity = _infer_quantity(requested_action, normalized_action, quantity, market_price, portfolio, holding)
-    planned_quantity = _adjust_quantity_with_context(
-        planned_quantity=planned_quantity,
-        normalized_action=normalized_action,
-        market_price=market_price,
-        portfolio=portfolio,
-        holding=holding,
-        stock_twin_context=stock_twin_context,
-        risk_snapshot=risk_snapshot,
-        regime_profile=regime_profile,
-    )
-    validation = _build_validation(requested_action, normalized_action, planned_quantity, market_price, holding)
-    estimated_amount = round((market_price or 0) * (planned_quantity or 0), 2)
     decision_case_id = await resolve_case_id(db, case_id=decision_case_id, insight_id=insight_id, task_id=task_id)
     if not decision_case_id:
         manual_case = await ensure_manual_case(
@@ -389,6 +394,35 @@ async def plan_execution(
         )
         decision_case_id = str(manual_case.case_id)
 
+    case = await get_case(decision_case_id, db) if decision_case_id else None
+    selected_option = _match_case_option(case.action_options if case else None, requested_action, normalized_action)
+
+    planned_quantity = _infer_quantity(requested_action, normalized_action, quantity, market_price, portfolio, holding)
+    if selected_option and market_price > 0:
+        if normalized_action == "buy":
+            target_pct = float(selected_option.get("recommended_position_pct", 0) or 0)
+            if target_pct > 0:
+                planned_quantity = max(_round_lot(float(portfolio.total_value or 0) * target_pct / 100 / market_price), 100)
+        elif normalized_action == "sell" and holding:
+            reduction_pct = float(selected_option.get("suggested_reduction_pct", 0) or 0)
+            if reduction_pct >= 99:
+                planned_quantity = holding.shares or planned_quantity
+            elif reduction_pct > 0:
+                planned_quantity = max(_round_lot((holding.shares or 0) * reduction_pct / 100), 100 if (holding.shares or 0) >= 100 else 1)
+
+    planned_quantity = _adjust_quantity_with_context(
+        planned_quantity=planned_quantity,
+        normalized_action=normalized_action,
+        market_price=market_price,
+        portfolio=portfolio,
+        holding=holding,
+        stock_twin_context=stock_twin_context,
+        risk_snapshot=risk_snapshot,
+        regime_profile=regime_profile,
+    )
+    validation = _build_validation(requested_action, normalized_action, planned_quantity, market_price, holding)
+    estimated_amount = round((market_price or 0) * (planned_quantity or 0), 2)
+
     plan = {
         "estimated_amount": estimated_amount,
         "market_price": round(market_price or 0, 4),
@@ -398,6 +432,8 @@ async def plan_execution(
         "regime_profile": regime_profile,
         "twin_context": stock_twin_context,
         "risk_snapshot": risk_snapshot,
+        "selected_option": selected_option or {},
+        "utility_summary": case.utility_summary if case else {},
     }
 
     execution: TradeExecution | None = None

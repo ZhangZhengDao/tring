@@ -29,6 +29,7 @@ async def get_or_create_memory(user_id: str, db: AsyncSession) -> UserMemory:
             inferred_risk="balanced",
             preference_summary="",
             playbook_patterns=[],
+            calibration_profile={},
             recent_summaries=[],
         )
         db.add(mem)
@@ -71,6 +72,26 @@ async def build_memory_context(user_id: str, db: AsyncSession) -> str:
             for p in (mem.playbook_patterns or [])[-5:]
         )
         parts.append(f"【已学习到的策略复盘】\n{playbooks}")
+
+    calibration = mem.calibration_profile or {}
+    confidence_tracking = calibration.get("confidence_tracking") or {}
+    weight_bias = calibration.get("weight_bias") or {}
+    if confidence_tracking or weight_bias:
+        snippets = []
+        if confidence_tracking:
+            latest_bucket = sorted(confidence_tracking.items())[-1]
+            snippets.append(
+                f"最近置信度桶 {latest_bucket[0]} 胜率 "
+                f"{(latest_bucket[1].get('wins', 0) / max(latest_bucket[1].get('total', 1), 1)):.0%}"
+            )
+        if weight_bias.get("confidence_adjustment"):
+            snippets.append(f"全局置信度偏置 {float(weight_bias.get('confidence_adjustment') or 0):+.2f}")
+        analyzer_bias = weight_bias.get("analyzer_bias") or {}
+        if analyzer_bias:
+            top_analyzer = max(analyzer_bias.items(), key=lambda item: abs(float(item[1] or 0)))
+            snippets.append(f"当前最强 analyzer 偏置 {top_analyzer[0]} {float(top_analyzer[1] or 0):+.2f}")
+        if snippets:
+            parts.append("【模型校准画像】\n" + "\n".join(f"• {item}" for item in snippets))
 
     adopted = [d for d in (mem.adopted_decisions or []) if d.get("adopted")]
     if adopted:

@@ -1,7 +1,20 @@
 """AI Quality Feedback Loop — adjusts confidence weights based on historical signal accuracy."""
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, Integer
+from sqlalchemy import select
+
 from backend.models import SignalHistory, UserMemory, Insight
+
+
+def _rate_to_delta(win_rate: float) -> float:
+    if win_rate >= 0.7:
+        return 0.06
+    if win_rate >= 0.58:
+        return 0.03
+    if win_rate <= 0.35:
+        return -0.06
+    if win_rate <= 0.45:
+        return -0.03
+    return 0.0
 
 
 async def get_learned_weights(user_id: str, db: AsyncSession) -> dict:
@@ -53,13 +66,21 @@ async def get_learned_weights(user_id: str, db: AsyncSession) -> dict:
 
     if not stats or sum(s.total for s in stats) < 5:
         # Not enough data, return defaults
+        memory_result = await db.execute(select(UserMemory).where(UserMemory.user_id == user_id))
+        memory = memory_result.scalars().first()
+        calibration_profile = memory.calibration_profile if memory else {}
+        weight_bias = (calibration_profile or {}).get("weight_bias") or {}
         return {
             "signal_strength_w": 0.40,
             "indicator_agreement_w": 0.30,
             "urgency_w": 0.30,
-            "confidence_adjustment": 0,
+            "confidence_adjustment": float(weight_bias.get("confidence_adjustment", 0) or 0),
             "data_quality": "insufficient",
             "total_evaluated": sum(s.total for s in stats) if stats else 0,
+            "analyzer_bias": dict(weight_bias.get("analyzer_bias") or {}),
+            "regime_bias": dict(weight_bias.get("regime_bias") or {}),
+            "twin_bias": dict(weight_bias.get("twin_bias") or {}),
+            "calibration_profile": calibration_profile or {},
         }
 
     total_signals = sum(s.total for s in stats)
@@ -120,6 +141,25 @@ async def get_learned_weights(user_id: str, db: AsyncSession) -> dict:
     indicator_w = round(indicator_w / total, 3)
     urgency_w = round(1 - signal_w - indicator_w, 3)
 
+    memory_result = await db.execute(select(UserMemory).where(UserMemory.user_id == user_id))
+    memory = memory_result.scalars().first()
+    calibration_profile = memory.calibration_profile if memory else {}
+    weight_bias = dict((calibration_profile or {}).get("weight_bias") or {})
+    analyzer_bias = dict(weight_bias.get("analyzer_bias") or {})
+    regime_bias = dict(weight_bias.get("regime_bias") or {})
+    twin_bias = dict(weight_bias.get("twin_bias") or {})
+    conf_adj = round(conf_adj + float(weight_bias.get("confidence_adjustment", 0) or 0), 2)
+
+    detector_stats = dict((calibration_profile or {}).get("detector_regime_stats") or {})
+    for analyzer, tone_map in detector_stats.items():
+        wins = 0
+        total_obs = 0
+        for tone_stats in (tone_map or {}).values():
+            wins += int(tone_stats.get("wins", 0) or 0)
+            total_obs += int(tone_stats.get("total", 0) or 0)
+        if total_obs >= 3:
+            analyzer_bias[analyzer] = round(float(analyzer_bias.get(analyzer, 0) or 0) + _rate_to_delta(wins / total_obs), 4)
+
     return {
         "signal_strength_w": signal_w,
         "indicator_agreement_w": indicator_w,
@@ -129,6 +169,10 @@ async def get_learned_weights(user_id: str, db: AsyncSession) -> dict:
         "total_evaluated": total_signals,
         "overall_accuracy": round(overall_accuracy, 3),
         "signal_accuracy": signal_accuracy,
+        "analyzer_bias": analyzer_bias,
+        "regime_bias": regime_bias,
+        "twin_bias": twin_bias,
+        "calibration_profile": calibration_profile or {},
     }
 
 
